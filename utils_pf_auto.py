@@ -1886,6 +1886,7 @@ def createOemofNodes(scenario_obj, calc_years):
             output_args = {busd[to1]: solph.flows.Flow(
                 variable_costs=convout_varto1costs_list,
                 investment=solph.Investment(
+                    minimum=cy['min_capacity_invest'],
                     maximum=cy['max_capacity_invest'],
                     minimum=0,
                     overall_maximum=cy['max_total_capacity'],
@@ -1915,6 +1916,7 @@ def createOemofNodes(scenario_obj, calc_years):
         #if converters_out information are NOT valid for all periods, BUT for each individual period
         elif not all(key == 'existing' for key in converters_out_dict[convout].keys()):
             #collect individual information for each period and generate lists for multi period optimization
+            convout_minimum_list = [converters_out_dict[convout][y]['min_capacity_invest'] for y in cy_list_adapted]
             convout_maximum_list = [converters_out_dict[convout][y]['max_capacity_invest'] for y in cy_list_adapted]
             convout_ep_cost_list = [(converters_out_dict[convout][y]['invest'] + converters_out_dict[convout][y]['inv1']) * tstp/8760 for y in cy_list_adapted]
             #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
@@ -1972,6 +1974,7 @@ def createOemofNodes(scenario_obj, calc_years):
             output_args = {busd[to1]: solph.flows.Flow(
                 variable_costs=convout_varto1costs_list,
                 investment=solph.Investment(
+                    minimum=convout_minimum_list,
                     maximum=convout_maximum_list,
                     minimum=0,
                     overall_maximum=cy['max_total_capacity'],
