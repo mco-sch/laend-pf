@@ -14,25 +14,27 @@ showTable = False
 #######################################
 
 # Start and end year of optimization
-start_year = 2025
-end_year = 2025
+start_year = 2024
+end_year = 2024
 
 calc_start = datetime(start_year, 1, 1, 00, 00)
 calc_end = datetime(end_year, 12, 31, 23, 00)
 
-# sets number of time steps. set 'None'to get full year, else set number of time steps in one year to look at
+# sets number of time steps. set 'None'to get full year (8760 time steps), 
+# else set number of time steps in one year to look at
 number_of_time_steps = None #8*24 #None
 
 
-# Auxiliary years (5 year steps)
+# Auxiliary years
 aux_years = True  # True to use representative years and select the steps. False to optimize each year individually
 aux_year_steps = 5  # years
+varname_el_bus = 'bus_el-mix' #name of electricity bus which is later used for shadow price calculation.
 
 # choose, if multi-period perfect foresight optimization (True) or myopic (False) 
 # be aware: 'myopic' is currently not really 'myopic', but only available for one single year
 # if it shall become a real myopic optimization, the myopic optimization loop must be programmed in 'laend_module_pf_auto.py'
 # and accessing the results after each optimization step must be programmed in utils_pf_auto.py:
-multiperiod_pf = True
+multiperiod_pf = False
 
 #######################################
 #### Set Optimization Objective
@@ -287,9 +289,7 @@ def_cn_fuel_based_only = False
 #### Financial settings
 #######################################
 
-# InvestCostDecrease = 0.01  # Annual cost decrease (technical progress)
-
-InvestWacc = 1e-11  #weighted average cost of capital, part of annuity calculation based on oemof.economics.annuity
+InvestWacc = 0.02  #weighted average cost of capital, part of annuity calculation based on oemof.economics.annuity
 DiscountRate = 1e-11  #pay attention: if discount rate is changed to >0, environmental impacts will also be discounted
 # kW (kWh for storage) investments below this value do not get passed as existing capacity to next year
 Invest_min_threshold = 0.1 #only applicable to myopic
@@ -320,7 +320,8 @@ solver_options = {
     # When using cbc, parameters should be "threads", "primalTolerance", "dualTolerance"
     'threads': 14,
     'feasibilitytol': 1e-6, #gurobi-standard: 1e-6
-    'optimalitytol': 1e-6 #gurobi-standard: 1e-6
+    'optimalitytol': 1e-6, #gurobi-standard: 1e-6
+    'mipgap': 1e-4, #gurobi-standard for MILP: 1e-4
 } if solver_options_on == True else {}
 
 continue_despite_storage_issues = None

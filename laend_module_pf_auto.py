@@ -3,6 +3,8 @@
 import logging
 from datetime import datetime
 import pandas as pd
+import pyomo.environ as pyo
+import gc
 
 # import oemof libraries
 import oemof.solph as solph
@@ -227,7 +229,7 @@ def optimizeForObjective(i, scenario, timeindex, periods, calc_years, run_name, 
             )
 
     #create oemof objects
-    new_nodes = utils.createOemofNodes(scenario_obj, calc_years)
+    new_nodes, constr = utils.createOemofNodes(scenario_obj, calc_years)
 
     # add new nodes and flows to energy system
     logging.info('Adding nodes to the energy system')
@@ -235,7 +237,19 @@ def optimizeForObjective(i, scenario, timeindex, periods, calc_years, run_name, 
 
     # creation of a least cost model from the energy system
     logging.info(f'Creating oemof model for {i}')
+    
+    # disable garbage collection to speed up model creation (relevant for large models)
+    gc.disable()
     om = Model(es, discount_rate=config_pf.DiscountRate)
+    if constr is not None:
+        for cstr, limit in constr.items():
+            om = solph.constraints.additional_investment_flow_limit(
+                om, cstr, limit=limit
+            )
+
+    #ask the solver to return dual values (e.g. shadow prices) of the constraints.
+    logging.info('Create obtainable dual values for constraints')
+    om.dual = pyo.Suffix(direction=pyo.Suffix.IMPORT)
 
     # set emission constraint (if config_pf.emission_constraint = False, all emissions & emission_constraint = 0)
 #    if not emission_constraint == 0:
@@ -251,8 +265,8 @@ def optimizeForObjective(i, scenario, timeindex, periods, calc_years, run_name, 
     # solving the linear problem using the given solver
     logging.info(f'Solving the optimization problem for {i}')
     ####################################################
-    om.solve(
-        solver=config_pf.solver, 
+    solver_results = om.solve(
+        solver=config_pf.solver,
         solve_kwargs={
             "tee": config_pf.solver_verbose,
             "options": {
@@ -260,41 +274,81 @@ def optimizeForObjective(i, scenario, timeindex, periods, calc_years, run_name, 
                 }
             }
         )
+
+    logging.info(f'Solving the optimization problem for {i} finished')
+    termination = solver_results.solver.termination_condition
+    om.feasible = str(termination) == "optimal"
     
-    logging.info(f'Successfully solved the optimization problem for {i}')
+    if not om.feasible:
+        logging.critical(f'Optimization for {i} was infeasible — stopping.')
+        raise SystemExit(1)
 
+    # fix integer variables and resolve model to obtain valid duals (only relevant for mixed-integer problems)
+    # Dual values (shadow prices) are only valid for linear problems. If the problem is mixed-integer,
+    # there are no dual values. Therefore, the integer variables are fixed and the problem resolved
+    # to obtain valid duals.
+    n_fixed = 0
+    for var in om.component_data_objects(pyo.Var, active=True):
+        if var.is_binary() or var.is_integer():
+            var.fix(round(pyo.value(var)))
+            n_fixed += 1
+    
+    if n_fixed > 0:
+        logging.info(f'Re-solving fixed-integer LP ({n_fixed} variables \
+                     fixed) to optain valid duals')
+        solver_results = om.solve(
+            solver=config_pf.solver,
+            solve_kwargs={
+                "tee": config_pf.solver_verbose,
+                "options": {
+                    **config_pf.solver_options
+                    }})
 
-    ###############################################################################
-    ####Process results
-    ###############################################################################      
-       
+    return om
+
+  
+def processResults(om, i, run_name, time, calc_years, scenario):    
     logging.info('Saving oemof results for further processing')
     results_main = solph.processing.results(om)
     results_meta = solph.processing.meta_results(om)
 
     #process results
     combined, investments, variable, flow_overview, LCA_columns = utils.processResults(results_main, results_meta, calc_years, scenario)
-    
-    #write results to .xlsx:
+    marginal_price_el = utils.extract_bus_marginal_prices(om,
+                                    om.es.timeindex,
+                                    bus_label=config_pf.varname_el_bus,
+                                    period_scaling=config_pf.aux_year_steps
+                                    )
+
+    #write results in different formats to .xlsx ans .csv:
     with pd.ExcelWriter(f'{run_name}\\files\\Results for {i}_{time}.xlsx') as writer:
         combined.to_excel(writer, sheet_name='combined')
         investments.to_excel(writer, sheet_name='investments')
         variable.to_excel(writer, sheet_name='variable')
     
-    flow_overview.to_excel(f'{run_name}\\files\\Results for {i}_FlowOverview_{time}.xlsx')
-    
+    flow_overview.to_csv(f'{run_name}\\files\\Results for {i}_FlowOverview_{time}.csv', 
+                         sep=';', 
+                         decimal=',')
+    marginal_price_el.to_csv(f'{run_name}\\files\\Results for {i}_marginal_prices_{time}.csv', 
+                         sep=';', 
+                         decimal=',')
+  
     combined_summarization = utils.summarizeIndividualResults(combined, LCA_columns, calc_years)
-    
     with pd.ExcelWriter(f'{run_name}\\files\\Results for {i}_summarized_{time}.xlsx') as writer:
         combined_summarization.to_excel(writer, sheet_name='combined')
         investments.to_excel(writer, sheet_name='investments')
         variable.to_excel(writer, sheet_name='variable')
-        
-    combined_annualized = utils.annualization(combined_summarization)
-    
+    combined_summarization.to_csv(f'{run_name}\\files\\Results for {i}_summarized_{time}.csv',
+                                 sep=';',
+                                 decimal=',')
+
+    combined_annualized = utils.annualization(combined_summarization)    
     with pd.ExcelWriter(f'{run_name}\\files\\Results for {i}_annualized_{time}.xlsx') as writer:
         combined_annualized.to_excel(writer, sheet_name='combined')
         investments.to_excel(writer, sheet_name='investments')
         variable.to_excel(writer, sheet_name='variable')
+    combined_annualized.to_csv(f'{run_name}\\files\\Results for {i}_annualized_{time}.csv',
+                               sep=';',
+                               decimal=',')
         
         

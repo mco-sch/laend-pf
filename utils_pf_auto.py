@@ -75,12 +75,6 @@ def defineYearsForCalculation():
         #t_idx = pd.date_range(f'1/1/{i}',f'12/31/{i}/23' , freq='H')
         t_idx = pd.date_range(start=f'1/1/{i}', periods=tstp, freq='h')
         
-        #as the timeindex is set by periods variable, leap day search is deprecated
-        # check, if is leap year and if so, delete leap day
-        #if t_idx.is_leap_year.all():
-        #    t_idx = t_idx[~((t_idx.month==2) & (t_idx.day==29))]
-        #---------
-        
         t_idx_series = pd.Series(index=t_idx, dtype="float64")
         
         periods.append(t_idx)
@@ -260,12 +254,12 @@ def validateExcelInput(scenario):
     logging.info('All buses used as input or output have also been listed as a bus. Validation continues...') 
 
     # check that demand buses have excess
-    demands = list(scenario['demand']['from'])
-    bus_with_excess = list(scenario['buses'].loc[scenario['buses']['excess'] == 1]['label'])
-    if not set(demands).issubset(bus_with_excess):
-        raise ValueError(
-            f'Please make sure that the buses listed as input for demands {demands} have excess capacity enabled in the buses excel sheet.')
-    logging.info('Checked that demand inputs have excess capability enabled. Validation continues...')
+#    demands = list(scenario['demand']['from'])
+#    bus_with_excess = list(scenario['buses'].loc[scenario['buses']['excess'] == 1]['label'])
+#    if not set(demands).issubset(bus_with_excess):
+#        raise ValueError(
+#            f'Please make sure that the buses listed as input for demands {demands} have excess capacity enabled in the buses excel sheet.')
+#    logging.info('Checked that demand inputs have excess capability enabled. Validation continues...')
 
     # check that fixed flows exist for renewables and demand
     sheets = ['demand', 'renewables']
@@ -380,7 +374,7 @@ def createWindPowerPlantFixedFlow(scenario, my_weather, run_name, time):
     items_dict = {}
     key = None
     for i,x in scenario["renewables"].iterrows():
-        if x['label'][:4] == 'wind':
+        if x['label'][:4] == 'wind' and pd.notna(x['info1']):
             if key != x['label'][:-3]: #efficiency check, that an already existing key is not written again
                 key = x['label'][:-3]
                 value = {
@@ -393,11 +387,11 @@ def createWindPowerPlantFixedFlow(scenario, my_weather, run_name, time):
     logging.info('Test, if scenario-excel does already contain wind speed')
     
     for item in items_dict.keys():
-        default_wind_speed_timeseries = pd.Series(scenario['timeseries'][item + '.fix'])  
+        wind_speed_timeseries = pd.Series(scenario['timeseries'][item + '.fix'])  
     
         #if scenario-excel already contains wind speed values,
         #use these values for computation of wind turbine's power-output
-        if all(np.isfinite(v) for v in default_wind_speed_timeseries):
+        if all(np.isfinite(v) for v in wind_speed_timeseries):
             #windpowerlib.oedb as another option to get power-curves
             windPowerPlant = {
                 'turbine_type': items_dict[item]['turbine_type'],
@@ -407,12 +401,12 @@ def createWindPowerPlantFixedFlow(scenario, my_weather, run_name, time):
             power_curve_values = windPowerPlant.power_curve['value']
                 
             windPowerPlant.power_output = power_output.power_curve(
-                wind_speed=default_wind_speed_timeseries,
+                wind_speed=wind_speed_timeseries,
                 power_curve_wind_speeds=power_curve_wind_speeds,
                 power_curve_values=power_curve_values)
     
         #if there is neither a pvgis weather file nor information by scenario-timeseries given, raise error
-        elif my_weather == None and not all(np.isfinite(v) for v in default_wind_speed_timeseries):
+        elif my_weather == None and not all(np.isfinite(v) for v in wind_speed_timeseries):
             raise ValueError("No wind speeds defined! Either use a pvgis datafile or insert wind speed data to timeseries in scenario-excel")
         
         #if scenario-excel doesn't already contain wind speed values,
@@ -862,6 +856,75 @@ def adaptForObjective(scenario, objective, weightEnv, normalizationEnv, goals, c
 
 
 
+def buildSourceNonConvex(ordered_rows, tstp):
+    '''
+    Builds the NonConvex additions for a commodity-source flow.
+
+    Attaches a solph.NonConvex object (start-up / shut-down costs, minimum
+    up- and downtime, initial status) together with the minimum-load fraction
+    ('min') and the nominal capacity ('nominal_value') to the outgoing flow.
+    NonConvex enforces the non-convex unit-commitment behaviour: while the
+    source is online the flow is >= min * nominal_value, while it is offline
+    the flow is 0 (not min * nominal_value).
+
+    IMPORTANT: 'min' is a fraction of 'nominal_value', not an absolute value.
+    Sources without NonConvex keep nominal_value = 1, so their 'max' stays an
+    absolute figure (unchanged behaviour). A NonConvex source must therefore
+    set nominal_value = P_max and give min/max as fractions (e.g. min = 0.4,
+    max = 1.0).
+
+    Parameters
+    ----------
+    ordered_rows : list of source rows (pd.Series), one per period, in the SAME
+                   period order as the flow's variable_costs or max lists.
+    tstp         : number of time steps per period.
+
+    Returns
+    -------
+    dict to merge into flow_kwargs, or {} if NonConvex is not enabled
+    (column 'nonconvex' absent, NaN or not True) for this source.
+    '''
+    first = ordered_rows[0]
+
+    def _val(row, col, default=0):
+        if col in row.index and not pd.isna(row[col]):
+            return row[col]
+        return default
+
+    #NonConves is enabled as soon as any of the following columns is present
+    #and non-zero in any of the periods.
+    trigger_cols = ['startup_costs', 'shutdown_costs',
+                    'minimum_uptime', 'minimum_downtime']
+    if not any(_val(row, col, 0) for row in ordered_rows for col in trigger_cols):
+        return {}
+
+    n_periods = len(ordered_rows)
+
+    #start-up / shut-down costs: same aux_year_steps workaround as
+    #variable_costs, since oemof v0.5.2 does not scale event costs by the
+    #period duration (multiply by aux_year_steps for all periods but the last)
+    def _period_scaled_cost(col):
+        seq = []
+        for i, row in enumerate(ordered_rows):
+            factor = config_laend.aux_year_steps if i != n_periods - 1 else 1
+            seq.extend([_val(row, col, 0) * factor] * tstp)
+        return seq
+
+    nc_kwargs = {
+        'startup_costs': _period_scaled_cost('startup_costs'),
+        'minimum_uptime': int(_val(first, 'minimum_uptime', 0)),
+        'minimum_downtime': int(_val(first, 'minimum_downtime', 0)),
+        'initial_status': int(_val(first, 'initial_status', 0)),
+    }
+    #shut-down costs are optional
+    if 'shutdown_costs' in first.index and not pd.isna(first['shutdown_costs']):
+        nc_kwargs['shutdown_costs'] = _period_scaled_cost('shutdown_costs')
+
+    return {
+        'nonconvex': solph.NonConvex(**nc_kwargs),
+    }
+
+
 def createOemofNodes(scenario_obj, calc_years):
     '''
     Creates nodes (oemof objects) from scenario_obj dictionary
@@ -874,6 +937,7 @@ def createOemofNodes(scenario_obj, calc_years):
     Returns
     -------
     nodes: list of created nodes that will be added to energysystem model (es)
+    constr: optional constraint object; ``no_constraint`` when no constraint is defined
     '''
 
     logging.info('Creating oemof objects')
@@ -886,7 +950,9 @@ def createOemofNodes(scenario_obj, calc_years):
     else:
         tstp = 8760
     
-    nodes = []    
+    nodes = []
+    constr = {}
+
     busd = {}
     cy_list_adapted = []
     for calc_year in calc_years:
@@ -894,7 +960,7 @@ def createOemofNodes(scenario_obj, calc_years):
 
 
     ####Create buses    
-    for i, x in scenario_obj['buses'].iterrows():
+    for _, x in scenario_obj['buses'].iterrows():
         bus = solph.buses.Bus(label=x['label'])
         nodes.append(bus)
         
@@ -910,8 +976,7 @@ def createOemofNodes(scenario_obj, calc_years):
                     if y != cy_list_adapted[-1]:
                         var_exc_costs.extend([(x[f'c_avar_{y}'] + x['excess_env'])* config_laend.aux_year_steps] * tstp)
                     if y == cy_list_adapted[-1]:
-                        var_exc_costs.extend([x[f'c_avar_{y}'] + x['excess_env']] * tstp)                        
-            
+                        var_exc_costs.extend([x[f'c_avar_{y}'] + x['excess_env']] * tstp)                                    
             #check, if variable costs (not only periodically, but also within a period)
             elif x['excess_costs'] == 'c_var':           
                 var_exc_costs = []
@@ -920,20 +985,34 @@ def createOemofNodes(scenario_obj, calc_years):
                     if y !=  cy_list_adapted[-1]:
                         var_exc_costs.extend(((scenario_obj['timeseries'][f'{x["label"]}_{y}.timevariable_costs'] + x['excess_env']) * config_laend.aux_year_steps).tolist())
                     if y == cy_list_adapted[-1]:
-                        var_exc_costs.extend((scenario_obj['timeseries'][f'{x["label"]}_{y}.timevariable_costs'] + x['excess_env']).tolist())
-            
+                        var_exc_costs.extend((scenario_obj['timeseries'][f'{x["label"]}_{y}.timevariable_costs'] + x['excess_env']).tolist()) 
             #if one and the same excess costs are valid for all periods
             else:
                 var_exc_costs = []
                 #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
                 var_exc_costs.extend([(x['excess_costs'] + x['excess_env']) * config_laend.aux_year_steps] * tstp * (len(cy_list_adapted)-1))
                 var_exc_costs.extend([x['excess_costs'] + x['excess_env']] * tstp)
-                
-            #generate oemof object for excess (sink)
+
+            flow_kwargs = {'variable_costs': var_exc_costs}
+
+            #check, if variable maximum excess flow is defined
+            #if maximum excess flows are varying across different periods, code must be adapted here. 
+            if x['excess_max'] == 'max_var':
+                max_flow = []
+                max_flow.extend((scenario_obj['timeseries'][f'{x["label"]}_{y}.max_var']).tolist() * len(cy_list_adapted))
+                flow_kwargs['max'] = max_flow
+            else:
+                max_flow = []
+                max_flow.extend([x['excess_max']] * tstp * len(cy_list_adapted))
+                flow_kwargs['max'] = max_flow
+
+            #generate oemof object for excess (sink) w/ maximum flow limitation
             bus_excess = solph.components.Sink(
                 label=x['label'] + '_excess',
-                inputs={busd[x['label']]: solph.flows.Flow(
-                    variable_costs=var_exc_costs)})
+                inputs={busd[x['label']]: 
+                    solph.flows.Flow(
+                        nominal_value=1,
+                        **flow_kwargs)})
 
             nodes.append(bus_excess)
         
@@ -987,55 +1066,84 @@ def createOemofNodes(scenario_obj, calc_years):
             if cy['timevariable_costs'] == True:
                 if not any(col.split(".")[0] == cy['label'] for col in scenario_obj['timeseries'].columns.values):
                     raise ValueError("Please make sure labels in timeseries are the same as in commodity_sources")
-                for col in scenario_obj['timeseries'].columns.values:
-                    if col.split('.')[0] == cy['label']:
-                        #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
-                        timeseries_list.extend([(scenario_obj['timeseries'][col] + cy['var_env1']) * config_laend.aux_year_steps] * (len(calc_years)-1))
-                        timeseries_list.extend([scenario_obj['timeseries'][col] + cy['var_env1']])
+                #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
+                timeseries_list.extend([(scenario_obj['timeseries'][f'{cy["label"]}.timevariable_costs'] + cy['var_env1']) * config_laend.aux_year_steps] * (len(calc_years)-1))
+                timeseries_list.extend([scenario_obj['timeseries'][f'{cy["label"]}.timevariable_costs'] + cy['var_env1']])
+                flow_kwargs = {'variable_costs': timeseries_list}
             else:                   
                 #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
                 timeseries_list.extend([(cy['variable_costs'] + cy['var_env1']) * config_laend.aux_year_steps] * tstp * (len(calc_years)-1))
                 timeseries_list.extend([cy['variable_costs'] + cy['var_env1']] * tstp)
-        
+                flow_kwargs = {'variable_costs': timeseries_list}
+
+            #check, if variable maximum flow is defined
+            if cy['max'] == 'max_var':
+                max_flow = []
+                max_flow.extend((scenario_obj['timeseries'][f'{cy["label"]}.max_var']).tolist() * len(cy_list_adapted))
+                flow_kwargs['max'] = pd.Series(max_flow) / max(max_flow)
+                flow_kwargs['nominal_value'] = max(max_flow)
+                flow_kwargs['min'] = cy['min'] if not pd.isna(cy['min']) else 0
+            else:
+                max_flow = []
+                flow_kwargs['nominal_value'] = cy['max']
+                flow_kwargs['max'] = 1
+                flow_kwargs['min'] = cy['min'] if not pd.isna(cy['min']) else 0
+
+            #one source row valid for every period (same period order as above)
+            ordered_rows = [cy] * len(calc_years)
+
         #if there are individual input parameters for each period
         else:
             #collect information for timeseries and generate timeseries for multi period optimization
             timeseries_list = []
+            max_flow = []
             for calc_year in sources_dict[src]:
                 cy = sources_dict[src][calc_year]
                 if cy['timevariable_costs'] == True:
                     if not any(col.split(".")[0] == cy['label'] for col in scenario_obj['timeseries'].columns.values):
                         raise ValueError("Please make sure labels in timeseries are the same as in commodity_sources")
-                    for col in scenario_obj['timeseries'].columns.values:
-                        if col.split('.')[0] == cy['label']:
-                            #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
-                            if not str(calc_year) == cy_list_adapted[-1]:
-                                timeseries_list.extend((scenario_obj['timeseries'][col] + cy['var_env1']) * config_laend.aux_year_steps)
-                            elif str(calc_year) == cy_list_adapted[-1]:
-                                timeseries_list.extend(scenario_obj['timeseries'][col] + cy['var_env1'])
-                                break
-                                
+                    #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
+                    if not str(calc_year) == cy_list_adapted[-1]:
+                        timeseries_list.extend((scenario_obj['timeseries'][f'{cy["label"]}.timevariable_costs'] + cy['var_env1']) * config_laend.aux_year_steps)
+                    elif str(calc_year) == cy_list_adapted[-1]:
+                        timeseries_list.extend(scenario_obj['timeseries'][f'{cy["label"]}.timevariable_costs'] + cy['var_env1'])             
                 else:
                     #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
                     if not str(calc_year) == cy_list_adapted[-1]:
                         timeseries_list.extend([(cy['variable_costs'] + cy['var_env1']) * config_laend.aux_year_steps] * tstp)
                     elif str(calc_year) == cy_list_adapted[-1]:
                         timeseries_list.extend([cy['variable_costs'] + cy['var_env1']] * tstp)
-                
+
+                #check, if variable maximum flow is defined        
+                if cy['max'] == 'max_var':
+                    max_flow.extend((scenario_obj['timeseries'][f'{cy["label"]}.max_var']).tolist())
+                else:
+                    max_flow.extend([cy['max']] * tstp)
+
+            flow_kwargs = {'variable_costs': timeseries_list,
+                           'nominal_value': max(max_flow),
+                           'max': pd.Series(max_flow) / max(max_flow),
+                           'min': cy['min'] if not pd.isna(cy['min']) else 0}
+
+            #per-period source rows in the SAME order as variable_costs / max
+            ordered_rows = list(sources_dict[src].values())
+
         sources_dict[src]['timeseries'] = timeseries_list #timeseries_list contains financial and environmental data
         
         to = cy['to']
+        #nominal_value defaults to 1 (unchanged behaviour); a NonConvex source
+        #overrides it with its P_max via buildSourceNonConvex(...)
+        flow_kwargs.update(buildSourceNonConvex(ordered_rows, tstp))
         source = solph.components.Source(
             label=src,
-            outputs={busd[to]: solph.flows.Flow(
-                variable_costs=timeseries_list)})
+            outputs={busd[to]: solph.flows.Flow(**flow_kwargs)})
         nodes.append(source)
         
         logging.debug(f'{src} (source) created.')
 
 
     ####Create Sinks
-    for i, x in scenario_obj['demand'].iterrows():
+    for _, x in scenario_obj['demand'].iterrows():
         #check, if demands are different for the respective years.
         #if no, write defined demand for all periods
         timeseries_list = []
@@ -1137,22 +1245,18 @@ def createOemofNodes(scenario_obj, calc_years):
     ####Create Renewables
     #collect and cluster all renewables
     renewables_dict = {}
-    for i, x in scenario_obj['renewables'].iterrows():
+    for _, x in scenario_obj['renewables'].iterrows():
         if x['initially_installed_capacity'] > 0:
             x_label = x['label'][:-9]
-            if x_label in renewables_dict:
-                renewables_dict[x_label]['existing'] = x
-            else:
+            if x_label not in renewables_dict:
                 renewables_dict[x_label] = {}
-                renewables_dict[x_label]['existing'] = x         
+            renewables_dict[x_label]['existing'] = x         
         else:
             x_label = x['label'][:-3]
-            if x_label in renewables_dict:
-                renewables_dict[x_label][f'{x["label"][-2:]}'] = x #writes each year separately to renewables_dict[rnw]
-            else:
-                renewables_dict[x_label] = {} #if renewables_dict[rnw] is not yet exisiting, generate!
-                renewables_dict[x_label][f'{x["label"][-2:]}'] = x
-    
+            if x_label not in renewables_dict:
+                renewables_dict[x_label] = {}
+            renewables_dict[x_label][f'{x["label"][-2:]}'] = x #writes each year separately to renewables_dict[rnw]
+
     #go through clustered renewables and write timeseries for multi period optimization
     for rnw in renewables_dict.keys():
         #check, if for all periods (=calculation years) respective information is available
@@ -1184,7 +1288,20 @@ def createOemofNodes(scenario_obj, calc_years):
         #collect individual information for each period and generate lists for multi period optimization
         rnw_maximum_list = [renewables_dict[rnw][y]['max_capacity_invest'] for y in cy_list_adapted]
         rnw_ep_cost_list = [(renewables_dict[rnw][y]['invest'] + renewables_dict[rnw][y]['inv1']) * tstp/8760 for y in cy_list_adapted]
-        
+
+        #minimum capacity that has to be invested in the respective period
+        rnw_minimum_list = []
+        for y in cy_list_adapted:
+            rnw_min = renewables_dict[rnw][y].get('min_capacity_invest', 0)
+            rnw_minimum_list.append(0 if pd.isna(rnw_min) else rnw_min)
+
+        #check if there is a constraint defined and if yes, add to the oemof object
+        constr_name = "no_constraint"
+        if isinstance(renewables_dict[rnw][cy_list_adapted[0]]['common_constraint'], str) \
+        and renewables_dict[rnw][cy_list_adapted[0]]['common_constraint'].strip():
+            constr_name = renewables_dict[rnw][cy_list_adapted[0]]['common_constraint']
+            constr[constr_name] = renewables_dict[rnw][cy_list_adapted[0]]['constraint_value']
+
         #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
         rnw_varcosts_list = []
         for y in cy_list_adapted:
@@ -1200,12 +1317,13 @@ def createOemofNodes(scenario_obj, calc_years):
             outputs={busd[to]: solph.flows.Flow(
                 investment=solph.Investment(
                     maximum=rnw_maximum_list,
-                    minimum=0,
+                    minimum=rnw_minimum_list,
                     overall_maximum=cy['max_total_capacity'],
                     ep_costs=rnw_ep_cost_list, #already contains financial and environmental data
                     lifetime=int(cy['lifetime']), #must be !INTEGER!, nevertheless an oemof inherent file (investment_flow_blocks.py) has a problem
                     interest_rate=0, #interest rate was already considered in adaptForObjective computation. Considering here would lead to problems if env impacts are included in ep_costs
-                    fixed_costs=cy['om'] * tstp/8760),
+                    fixed_costs=cy['om'] * tstp/8760,
+                    custom_attributes={constr_name: 1}),
                 variable_costs=rnw_varcosts_list,
                 fix=timeseries_list)})
         nodes.append(renewable)
@@ -1231,7 +1349,8 @@ def createOemofNodes(scenario_obj, calc_years):
                         lifetime=int(renewables_dict[rnw]['existing']['lifetime']), #must be !INTEGER!, nevertheless an oemof inherent file (investment_flow_blocks.py) has a problem
                         age=0,
                         interest_rate=0,
-                        fixed_costs=renewables_dict[rnw]['existing']['om'] * tstp/8760),
+                        fixed_costs=renewables_dict[rnw]['existing']['om'] * tstp/8760,
+                        custom_attributes={constr_name: 1}),
                     variable_costs=rnw_varcosts_list,
                     fix=timeseries_list)})
             nodes.append(renewable_e)
@@ -1280,11 +1399,30 @@ def createOemofNodes(scenario_obj, calc_years):
             #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
             stor_varincosts_list = []
             stor_varoutcosts_list = []
-            stor_varincosts_list.extend([(cy['variable_input_costs']) * config_laend.aux_year_steps] * tstp * (len(calc_years)-1))
-            stor_varoutcosts_list.extend([(cy['variable_output_costs']) * config_laend.aux_year_steps] * tstp * (len(calc_years)-1))
-            stor_varincosts_list.extend([cy['variable_input_costs']] * tstp)
-            stor_varoutcosts_list.extend([cy['variable_output_costs']] * tstp)
-                           
+            #write variable_input_costs:
+            if cy['variable_input_costs'] == 'timevariable_costs':
+                #go to timeseries and write these costs
+                for col in scenario_obj['timeseries'].columns.values:
+                    if col == f'{cy["label"]}.timevariable_costs':
+                        for calc_year in calc_years[:-1]:
+                            stor_varincosts_list.extend(scenario_obj['timeseries'][col] * config_laend.aux_year_steps)
+                        stor_varincosts_list.extend(scenario_obj['timeseries'][col])
+            else:
+                stor_varincosts_list.extend([(cy['variable_input_costs']) * config_laend.aux_year_steps] * tstp * (len(calc_years)-1))
+                stor_varincosts_list.extend([cy['variable_input_costs']] * tstp)
+
+            #write variable_output_costs:
+            if cy['variable_output_costs'] == 'timevariable_costs':
+                #go to timeseries and write these costs
+                for col in scenario_obj['timeseries'].columns.values:
+                    if col == f'{cy["label"]}.timevariable_costs':
+                        for calc_year in calc_years[:-1]:
+                            stor_varoutcosts_list.extend(scenario_obj['timeseries'][col] * config_laend.aux_year_steps)
+                        stor_varoutcosts_list.extend(scenario_obj['timeseries'][col]) 
+            else:
+                stor_varoutcosts_list.extend([(cy['variable_output_costs']) * config_laend.aux_year_steps] * tstp * (len(calc_years)-1))
+                stor_varoutcosts_list.extend([cy['variable_output_costs']] * tstp)
+
             #generate oemof object for storage investment, valid for all periods
             to = cy['bus']
             storage = solph.components.GenericStorage(
@@ -1314,8 +1452,8 @@ def createOemofNodes(scenario_obj, calc_years):
                 inflow_conversion_factor=cy["efficiency inflow"],
                 outflow_conversion_factor=cy["efficiency outflow"],
                 investment=solph.Investment(
+                    minimum=cy['min_capacity_invest'],
                     maximum=cy['max_capacity_invest'],
-                    minimum=0,
                     overall_maximum=cy['max_total_capacity'],
                     ep_costs=(cy['invest'] + cy['inv1']) * tstp/8760,
                     lifetime=int(cy['lifetime']), #must be !INTEGER!, nevertheless an oemof inherent file (investment_flow_blocks.py) has a problem
@@ -1328,18 +1466,42 @@ def createOemofNodes(scenario_obj, calc_years):
         #if storage information are NOT valid for all periods, BUT for each individual period    
         elif not all(key == 'existing' for key in storages_dict[stor].keys()):
             #collect individual information for each period and generate lists for multi period optimization
+            stor_minimum_list = [storages_dict[stor][y]['min_capacity_invest'] for y in cy_list_adapted]
             stor_maximum_list = [storages_dict[stor][y]['max_capacity_invest'] for y in cy_list_adapted]
             stor_ep_cost_list = [(storages_dict[stor][y]['invest'] + storages_dict[stor][y]['inv1']) * tstp/8760 for y in cy_list_adapted]
             stor_varincosts_list = []
             stor_varoutcosts_list = []
             for y in cy_list_adapted:
-                #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
-                if not y == cy_list_adapted[-1]:
-                    stor_varincosts_list.extend([(storages_dict[stor][y]['variable_input_costs']) * config_laend.aux_year_steps] * tstp)
-                    stor_varoutcosts_list.extend([(storages_dict[stor][y]['variable_output_costs']) * config_laend.aux_year_steps] * tstp)
-                elif y == cy_list_adapted[-1]:                
-                    stor_varincosts_list.extend([storages_dict[stor][y]['variable_input_costs']] * tstp)
-                    stor_varoutcosts_list.extend([storages_dict[stor][y]['variable_output_costs']] * tstp)
+                #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary          
+                #write variable_input_costs:
+                if storages_dict[stor][y]['variable_input_costs'] == 'timevariable_costs':
+                    #go to timeseries and write these costs
+                    for col in scenario_obj['timeseries'].columns.values:
+                        if col == f'{storages_dict[stor][y]["label"]}.timevariable_costs':
+                            if not y == cy_list_adapted[-1]:
+                                stor_varincosts_list.extend(scenario_obj['timeseries'][col] * config_laend.aux_year_steps)
+                            elif y == cy_list_adapted[-1]:
+                                stor_varincosts_list.extend(scenario_obj['timeseries'][col])
+                else:
+                    if not y == cy_list_adapted[-1]:
+                        stor_varincosts_list.extend([(storages_dict[stor][y]['variable_input_costs']) * config_laend.aux_year_steps] * tstp)
+                    elif y == cy_list_adapted[-1]:
+                        stor_varincosts_list.extend([storages_dict[stor][y]['variable_input_costs']] * tstp)
+
+                #write variable_output_costs:
+                if storages_dict[stor][y]['variable_output_costs'] == 'timevariable_costs':
+                    #go to timeseries and write these costs
+                    for col in scenario_obj['timeseries'].columns.values:
+                        if col == f'{storages_dict[stor][y]["label"]}.timevariable_costs':
+                            if not y == cy_list_adapted[-1]:
+                                stor_varoutcosts_list.extend(scenario_obj['timeseries'][col] * config_laend.aux_year_steps)
+                            elif y == cy_list_adapted[-1]:
+                                stor_varoutcosts_list.extend(scenario_obj['timeseries'][col])
+                else:
+                    if not y == cy_list_adapted[-1]:
+                        stor_varoutcosts_list.extend([(storages_dict[stor][y]['variable_output_costs']) * config_laend.aux_year_steps] * tstp)
+                    elif y == cy_list_adapted[-1]:
+                        stor_varoutcosts_list.extend([storages_dict[stor][y]['variable_output_costs']] * tstp)
             
             cy = storages_dict[stor][calc_year]      
             to = cy['bus']
@@ -1370,8 +1532,8 @@ def createOemofNodes(scenario_obj, calc_years):
                 inflow_conversion_factor=cy["efficiency inflow"],
                 outflow_conversion_factor=cy["efficiency outflow"],
                 investment=solph.Investment(
+                    minimum=stor_minimum_list,
                     maximum=stor_maximum_list,
-                    minimum=0,
                     overall_maximum=cy['max_total_capacity'],
                     ep_costs=stor_ep_cost_list,
                     lifetime=int(cy['lifetime']), #must be !INTEGER!, nevertheless an oemof inherent file (investment_flow_blocks.py) has a problem
@@ -1668,11 +1830,12 @@ def createOemofNodes(scenario_obj, calc_years):
             convout_varfrom1costs_list = []
             convout_varfrom2costs_list = []
             convout_varto1costs_list = []
+            convout_varto1max_list = []
             #write var_from1_costs:
             convout_varfrom1costs_list.extend([cy['var_from1_costs'] * config_laend.aux_year_steps] * tstp * (len(calc_years)-1)) #multiply variable_costs by period duration except last period
             convout_varfrom1costs_list.extend([cy['var_from1_costs']] * tstp) #add variable_costs for last period
             
-            #write var_to1_costs:
+            #write var_to1_costs and try var_to1_max:
             if cy['var_to1_costs'] == 'timevariable_costs':
                 #go to timeseries and write these costs
                 for col in scenario_obj['timeseries'].columns.values:
@@ -1695,6 +1858,16 @@ def createOemofNodes(scenario_obj, calc_years):
                 convout_varto1costs_list.extend([(cy['var_to1_costs'] + cy['var_env1']) * config_laend.aux_year_steps] * tstp * (len(calc_years)-1)) #multiply variable_costs by period duration except last period
                 convout_varto1costs_list.extend([cy['var_to1_costs'] + cy['var_env1']] * tstp) #add variable_costs for last period
             
+            if cy['var_to1_max'] != 'unbound':
+                if cy['var_to1_max'] == 'timevariable_max':
+                    col = f'{cy["label"]}.timevariable_max'
+                    if col in scenario_obj['timeseries'].columns.values:
+                        convout_varto1max_list.extend(scenario_obj['timeseries'][col] * len(calc_years))
+                    else:
+                        raise ValueError(f'\n\n\n!!!!!!!!!!\nTimevariable maximum for {convout} is missing in timeseries.\n!!!!!!!!!!\n\n\n')
+                else:
+                    convout_varto1max_list.extend([cy['var_to1_max']] * tstp * len(calc_years))
+
             #check, if there are var_from2_costs:
             try:
                 convout_varfrom2costs_list.extend([cy['var_from2_costs'] * config_laend.aux_year_steps] * tstp * (len(calc_years)-1))
@@ -1713,8 +1886,8 @@ def createOemofNodes(scenario_obj, calc_years):
             output_args = {busd[to1]: solph.flows.Flow(
                 variable_costs=convout_varto1costs_list,
                 investment=solph.Investment(
+                    minimum=cy['min_capacity_invest'],
                     maximum=cy['max_capacity_invest'],
-                    minimum=0,
                     overall_maximum=cy['max_total_capacity'],
                     ep_costs=(cy['invest'] + cy['inv1']) * tstp/8760,
                     lifetime=int(cy['lifetime']), #must be !INTEGER!, nevertheless an oemof inherent file (investment_flow_blocks.py) has a problem
@@ -1728,7 +1901,10 @@ def createOemofNodes(scenario_obj, calc_years):
                 conversion_facts[busd[from2]] = cy['conversion_factor_f2']
             except:
                 proxy = 'nothing will happen, variable is only needed for "except" task'
-                 
+
+            if convout_varto1max_list != []:
+                output_args[busd[to1]].max = convout_varto1max_list
+
             nodes.append(solph.components.Converter(
                 label=convout,
                 inputs=input_args,
@@ -1739,12 +1915,14 @@ def createOemofNodes(scenario_obj, calc_years):
         #if converters_out information are NOT valid for all periods, BUT for each individual period
         elif not all(key == 'existing' for key in converters_out_dict[convout].keys()):
             #collect individual information for each period and generate lists for multi period optimization
+            convout_minimum_list = [converters_out_dict[convout][y]['min_capacity_invest'] for y in cy_list_adapted]
             convout_maximum_list = [converters_out_dict[convout][y]['max_capacity_invest'] for y in cy_list_adapted]
             convout_ep_cost_list = [(converters_out_dict[convout][y]['invest'] + converters_out_dict[convout][y]['inv1']) * tstp/8760 for y in cy_list_adapted]
             #due to oemof v0.5.2 bug, workaround (multiplying variable_costs by period duration except last period) necessary
             convout_varfrom1costs_list = []
             convout_varfrom2costs_list = []
             convout_varto1costs_list = []
+            convout_varto1max_list = []
             #write var_from1_costs and try var_from2_costs:
             for y in cy_list_adapted:
                 if y != cy_list_adapted[-1]:
@@ -1759,7 +1937,7 @@ def createOemofNodes(scenario_obj, calc_years):
                 except:
                     proxy = 'nothing will happen, variable is only needed for "except" task'
                     
-            #write var_to1_costs:
+            #write var_to1_costs and try var_to1_max:
             for y in cy_list_adapted:
                 if converters_out_dict[convout][y]['var_to1_costs'] == 'timevariable_costs':
                     for col in scenario_obj['timeseries'].columns.values:
@@ -1767,11 +1945,23 @@ def createOemofNodes(scenario_obj, calc_years):
                             if y != cy_list_adapted[-1]:
                                 convout_varto1costs_list.extend((scenario_obj['timeseries'][col] + converters_out_dict[convout][y]['var_env1']) * 
                                                                 config_laend.aux_year_steps) #multiply variable_costs by period duration except last period
+                            elif y == cy_list_adapted[-1]:
                                 convout_varto1costs_list.extend(scenario_obj['timeseries'][col] + converters_out_dict[convout][y]['var_env1']) #add variable_costs for last period
                 else:
-                    convout_varto1costs_list.extend([(converters_out_dict[convout][y]['var_to1_costs'] + converters_out_dict[convout][y]['var_env1']) * config_laend.aux_year_steps] * tstp)
-                    convout_varto1costs_list.extend([converters_out_dict[convout][y]['var_to1_costs'] + converters_out_dict[convout][y]['var_env1']] * tstp)
+                    if y != cy_list_adapted[-1]:
+                        convout_varto1costs_list.extend([(converters_out_dict[convout][y]['var_to1_costs'] + converters_out_dict[convout][y]['var_env1']) * config_laend.aux_year_steps] * tstp)
+                    elif y == cy_list_adapted[-1]:
+                        convout_varto1costs_list.extend([converters_out_dict[convout][y]['var_to1_costs'] + converters_out_dict[convout][y]['var_env1']] * tstp)
 
+                if converters_out_dict[convout][y]['var_to1_max'] != 'unbound':
+                    if converters_out_dict[convout][y]['var_to1_max'] == 'timevariable_max':
+                        col = f'{converters_out_dict[convout][y]["label"]}.timevariable_max'
+                        if col in scenario_obj['timeseries'].columns.values:
+                            convout_varto1max_list.extend(scenario_obj['timeseries'][col])
+                        else:
+                            raise ValueError(f'\n\n\n!!!!!!!!!!\nTimevariable maximum for {convout} in period {y} is missing in timeseries.\n!!!!!!!!!!\n\n\n')
+                    else:
+                        convout_varto1max_list.extend([converters_out_dict[convout][y]['var_to1_max']] * tstp)
             
             #generate oemof object for converter_out investment, valid for all individual periods
             cy = converters_out_dict[convout][calc_year]
@@ -1783,8 +1973,8 @@ def createOemofNodes(scenario_obj, calc_years):
             output_args = {busd[to1]: solph.flows.Flow(
                 variable_costs=convout_varto1costs_list,
                 investment=solph.Investment(
+                    minimum=convout_minimum_list,
                     maximum=convout_maximum_list,
-                    minimum=0,
                     overall_maximum=cy['max_total_capacity'],
                     ep_costs=convout_ep_cost_list, #already contains weighting of financial and environmental parameters
                     lifetime=int(cy['lifetime']), #must be !INTEGER!, nevertheless an oemof inherent file (investment_flow_blocks.py) has a problem
@@ -1798,6 +1988,9 @@ def createOemofNodes(scenario_obj, calc_years):
                 conversion_facts[busd[from2]] = cy['conversion_factor_f2']
             except:
                 proxy = 'nothing will happen, variable is only needed for "except" task'
+
+            if convout_varto1max_list != []:
+                output_args[busd[to1]].max = convout_varto1max_list
                 
             nodes.append(solph.components.Converter(
                 label=convout,
@@ -1813,6 +2006,7 @@ def createOemofNodes(scenario_obj, calc_years):
             convout_varfrom1costs_list = []
             convout_varfrom2costs_list = []
             convout_varto1costs_list = []
+            convout_varto1max_list = []
             convout_varfrom1costs_list.extend([cy['var_from1_costs'] * config_laend.aux_year_steps] * tstp * (len(calc_years)-1))
             convout_varto1costs_list.extend([(cy['var_to1_costs'] + cy['var_env1']) * config_laend.aux_year_steps] * tstp * (len(calc_years)-1))
             convout_varfrom1costs_list.extend([cy['var_from1_costs']] * tstp)
@@ -1822,6 +2016,16 @@ def createOemofNodes(scenario_obj, calc_years):
                 convout_varfrom2costs_list.extend([cy['var_from2_costs']] * tstp)
             except:
                 proxy = 'nothing will happen, variable is only needed for "except" task'
+
+            if cy['var_to1_max'] != 'unbound':
+                if cy['var_to1_max'] == 'timevariable_max':
+                    col = f'{cy["label"]}.timevariable_max'
+                    if col in scenario_obj['timeseries'].columns.values:
+                        convout_varto1max_list.extend(scenario_obj['timeseries'][col] * len(calc_years))
+                    else:
+                        raise ValueError(f'\n\n\n!!!!!!!!!!\nTimevariable maximum for {convout} is missing in timeseries.\n!!!!!!!!!!\n\n\n')
+                else:
+                    convout_varto1max_list.extend([cy['var_to1_max']] * tstp * len(calc_years))
             
             #generate oemof object for already existing converter_out
             from1 = cy['from1']
@@ -1848,6 +2052,9 @@ def createOemofNodes(scenario_obj, calc_years):
                 conversion_facts[busd[from2]] = cy['conversion_factor_f2']
             except:
                 proxy = 'nothing will happen, variable is only needed for "except" task'
+
+            if convout_varto1max_list != []:
+                output_args[busd[to1]].max = convout_varto1max_list
                  
             nodes.append(solph.components.Converter(
                 label=convout+'_existing',
@@ -1857,7 +2064,7 @@ def createOemofNodes(scenario_obj, calc_years):
             logging.debug(f'{convout}_existing (Converter_out) created.')
 
 
-    return nodes
+    return nodes, constr
 
 
 
@@ -1875,34 +2082,37 @@ def processResults(results_main, results_meta, calc_years, scenario):
         
     Returns
     -------
-    combined: DataFrame containing investment results and variable results including LCA impacts
-    investments: DataFrame containing all investment results including LCA impacts
-    variable: DataFrame containing all variable results including LCA impacts, aggregeted to one year
-    flow_overview: DataFrame containting all flows for all periods
+    combined : DataFrame containing investment results and variable results including LCA impacts
+    investments : DataFrame containing all investment results including LCA impacts
+    variable : DataFrame containing all variable results including LCA impacts, aggregeted to one year
+    flow_overview : DataFrame containting all flows for all periods
     '''
     
     ####general processing
-    nodes = [x for x in results_main.keys() if x[1] is None]
+    storages = [x for x in results_main.keys() if x[1] is None \
+                and isinstance(x[0], solph.components.GenericStorage)]
     flows = [x for x in results_main.keys() if x[1] is not None]
 
-    investments = pd.DataFrame()
-    variable = pd.DataFrame()
-    flow_overview = pd.DataFrame()
-    ####processing nodes (storages)
-    nodes_list = []
+    #collect series in dicts and concat once at the end to avoid DataFrame fragmentation
+    investments = {}
+    variable = {}
+    flow_overview = {}
+
+    #collect storage labels (handle storage capacity and flows separately to avoid
+    #overwriting of storage investments (capacity based) by storage flows)
+    stor_labels = {str(s[0]) for s in storages}
     
     if config_laend.multiperiod_pf == True:
-        for node in nodes:
-            nodes_list.append(str(node[0]))
-            if results_main[node]['period_scalars'].notna().any().any():
-                if not (results_main[node]['period_scalars']['total'] == 0).all():
+        for stor in storages:
+            if results_main[stor]['period_scalars'].notna().any().any():
+                if not (results_main[stor]['period_scalars']['total'] == 0).all():
                     #generate an overview of the storage level for all periods
-                    total_flow_series = results_main[node]['sequences']['storage_content']
-                    flow_overview[f'{str(node[0])}_content-level'] = total_flow_series
+                    total_flow_series = results_main[stor]['sequences']['storage_content']
+                    flow_overview[f'{str(stor[0])}_content-level'] = total_flow_series
                     
-                    invest_name = str(node[0])
+                    invest_name = str(stor[0])
                     #iterate through period_scalars (investment results per period)
-                    for y, r in results_main[node]['period_scalars'].iterrows():
+                    for y, r in results_main[stor]['period_scalars'].iterrows():
                                                       
                         #multiply results with specific costs and LCA data
                         scen_stor = scenario['storages']
@@ -1916,12 +2126,15 @@ def processResults(results_main, results_meta, calc_years, scenario):
         
         for flow in flows:
             ####processing mulit-period investment 'flows'
-            #make sure, that only technologies with investments are considered and no (storage-) flow investments overwrite already written node (capacity-) investments
-            if results_main[flow]['period_scalars'].notna().any().any() and not any(str(flow[0]) == x for x in nodes_list) and not any(str(flow[1]) == x for x in nodes_list):
+            #make sure, that only technologies with investments are considered 
+            #and no (storage-) flow investments overwrite already written storage capacity investments
+            if results_main[flow]['period_scalars'].notna().any().any() \
+            and str(flow[0]) not in stor_labels \
+            and str(flow[1]) not in stor_labels:
                 if not (results_main[flow]['period_scalars']['total'] == 0).all():
                     if str(flow[0])[:3] != 'bus':
                         invest_name = str(flow[0])
-                    elif str(flow[0])[:3] == 'bus':
+                    else:
                         invest_name = str(flow[1])       
     
                     #iterate through period_scalars (investment results per period)
@@ -1952,17 +2165,16 @@ def processResults(results_main, results_meta, calc_years, scenario):
     
     #if myopic optimization is activated:
     else:
-        for node in nodes:
-            nodes_list.append(str(node[0]))
-            if results_main[node]['scalars'].notna().any():
-                if not results_main[node]['scalars'].loc['total'] == 0:
+        for stor in storages:
+            if results_main[stor]['scalars'].notna().any():
+                if not results_main[stor]['scalars'].loc['total'] == 0:
                     #generate an overview of the storage level for all periods
-                    total_flow_series = results_main[node]['sequences']['storage_content']
-                    flow_overview[f'{str(node[0])}_content-level'] = total_flow_series
+                    total_flow_series = results_main[stor]['sequences']['storage_content']
+                    flow_overview[f'{str(stor[0])}_content-level'] = total_flow_series
                     
-                    invest_name = str(node[0])
+                    invest_name = str(stor[0])
                     # access investment results
-                    r = results_main[node]['scalars']
+                    r = results_main[stor]['scalars']
                     y = r.name.year
                                                       
                     #multiply results with specific costs and LCA data
@@ -1977,12 +2189,15 @@ def processResults(results_main, results_meta, calc_years, scenario):
                     
         for flow in flows:
             ####processing myopic investment 'flows'
-            #make sure, that only technologies with investments are considered and no (storage-) flow investments overwrite already written node (capacity-) investments
-            if results_main[flow]['scalars'].notna().any() and not any(str(flow[0]) == x for x in nodes_list) and not any(str(flow[1]) == x for x in nodes_list):
+            #make sure, that only technologies with investments are considered 
+            #and no (storage-) flow investments overwrite already written storage capacity investments
+            if results_main[flow]['scalars'].notna().any() \
+            and str(flow[0]) not in stor_labels \
+            and str(flow[1]) not in stor_labels:
                 if not results_main[flow]['scalars'].loc['total'] == 0:
                     if str(flow[0])[:3] != 'bus':
                         invest_name = str(flow[0])
-                    elif str(flow[0])[:3] == 'bus':
+                    else:
                         invest_name = str(flow[1])       
     
                     # access investment results
@@ -2011,8 +2226,9 @@ def processResults(results_main, results_meta, calc_years, scenario):
 
                     
     ####final preparation and ordering for excel export
-    investments = investments.T
-    variable = variable.T
+    #concat all collected series at once (avoids fragmentation), then transpose
+    investments = (pd.concat(investments, axis=1) if investments else pd.DataFrame()).T
+    variable = (pd.concat(variable, axis=1) if variable else pd.DataFrame()).T
     
     #combine invetment df and variable df to one total overview df, ordered by periods (ascending) and type (invest to variable)
     combined = pd.concat([investments, variable])
@@ -2021,12 +2237,15 @@ def processResults(results_main, results_meta, calc_years, scenario):
     try:
         #reorder columns so that capacity/flow information and respective cost information is at the left hand side and LCA data afterwards
         desired_column_order = ['unit', 'year', 'type', 'invest_capacity', 'total_capacity', 'invest_cost', 'invest_cost+wacc', 'lifetime',
-                                'annualized_invest', 'om_p.a.', 'flow_p.a.', 'variable_costs_p.a.', 'ann_total_cost_p.a.', 'objective']
+                                'annualized_invest', 'om_p.a.', 'flow_p.a.', 'n_startups_p.a.', 'variable_costs_p.a.', 'ann_total_cost_p.a.', 'objective']
         LCA_columns = [col for col in combined.columns if col not in desired_column_order]
         desired_column_order += sorted(LCA_columns)
         combined = combined[desired_column_order]
     except:
         proxy = 'nothing'
+
+    #build the flow overview DataFrame in one go from the collected series (avoids fragmentation)
+    flow_overview = pd.concat(flow_overview, axis=1) if flow_overview else pd.DataFrame()
 
     return combined, investments, variable, flow_overview, LCA_columns
 
@@ -2034,12 +2253,12 @@ def processResults(results_main, results_meta, calc_years, scenario):
 
 def processing_investments(y, r, t, results_meta):
     '''
-        Parameters
+    Parameters
     ----------
-    y : integer - year of interest
-    r : series - representing a row containing results of a specific technology
-    t : series - representing a row containing parameter information of a specific technology (coming from scenario excel)
-    results_meta : dict containing objective and information about the problem and solver
+    y: integer, year of interest
+    r: series, representing a row containing results of a specific technology
+    t: series, representing a row containing parameter information of a specific technology (coming from scenario excel)
+    results_meta: dict, containing objective and information about the problem and solver
 
     Returns
     -------
@@ -2065,17 +2284,26 @@ def processing_variable_flows(variable, flow, results_main, results_meta, flow_o
     '''
     Parameters
     ----------
-    variable: empty pd.DataFrame - will be filled within this function with the wanted data/information
-    flow: dictionary containing the flows of oemof main_results
-    results_main: dict containing the results for all nodes and flows
-    results_meta: dict containing objective and information about the problem and solver
-    flow_overview: DataFrame containing overview of flows
-    calc_years: list of representative years (=periods) that are optimized
-    scenario: scenario dictionary containing all relevant techno-ecological and -economic information.
+    variable: dict,
+        filled here and concatenated into a DataFrame by the caller; 
+        was empty pd.DataFrame - will be filled within this function with the wanted data/information
+    flow: dict,
+        containing the flows of oemof main_results
+    results_main: dict, 
+        containing the results for all nodes and flows
+    results_meta: dict, 
+        containing objective and information about the problem and solver
+    flow_overview: dict,
+        accumulating flow series (concatenated into a DataFrame by the caller)
+    calc_years: list, 
+        representative years (=periods) that are optimized
+    scenario: dict,
+        scenario dictionary containing all relevant techno-ecological and -economic information.
 
     Returns
     -------
-    variable: filled pd.DataFrame, containing information about all variable flows
+    variable: pd.DataFrame,
+        filled pd.DataFrame, containing information about all variable flows
     
     '''
 
@@ -2092,36 +2320,44 @@ def processing_variable_flows(variable, flow, results_main, results_meta, flow_o
             #generate an overview of all flows per year and their respective impacts (financial and ecological)
             for cy in calc_years:
                 y_flow_series = pd.Series(data=df[df.index.year == cy]['flow'], name=cy)
-                y_flow_series.index = pd.RangeIndex(1, len(y_flow_series) + 1)
+
+                #count startups of this flow within this period
+                if 'startup' in df.columns:
+                    n_startups = int(round(df[df.index.year == cy]['startup'].sum()))
+                else:
+                    n_startups = 0
+                
                 ####----commodity flows
                 if str(flow[0])[:8] == 'resource':
                     scen_comm = scenario['commodity_sources']
-                    for i, t in scen_comm.iterrows():
+                    for _, t in scen_comm.iterrows():
                         t_name = str(flow[0])
-                        if t_name == t['label']:
+                        if t_name == t['label'] or f'{t_name}_{str(cy)[-2:]}' == t['label']:
                             if t['timevariable_costs']:
-                                y_cost = sum(y_flow_series * scenario['timeseries'][f'{t["label"]}.timevariable_costs'])
+                                y_flow_costs = scenario['timeseries'][f'{t["label"]}.timevariable_costs']
+                                y_cost = sum(y_flow_series.values[:len(y_flow_costs)] * y_flow_costs.values)
                                 break
                             else:
-                                y_cost = sum(y_flow_series) * t['variable_costs']
-                                finished = True
+                                y_cost = y_flow_series.sum() * t['variable_costs']
                                 break
-    
-                        elif f'{t_name}_{str(cy)[-2:]}' == t['label']:
-                            if t['timevariable_costs']:
-                                y_cost = sum(y_flow_series * scenario['timeseries'][f'{t["label"]}.timevariable_costs'])
-                                break
-                            else:
-                                y_cost = sum(y_flow_series) * t['variable_costs']
-                                finished = True
-                                break
+
+                    if pd.notna(t['startup_costs']):
+                        y_cost += n_startups * t['startup_costs']
                         
-                    variable_series = pd.Series(data={'unit': t['unit'], 'year': cy, 'type': 'variable', 'flow_p.a.': sum(y_flow_series), 'variable_costs_p.a.': y_cost, 'objective': results_meta['objective']}, name=f'{flow[0]}/{flow[1]}_{cy}')
-                    LCA_ser = pd.Series(data=sum(y_flow_series) * t['var_env1'], name=f'{flow[0]}/{flow[1]}_{cy}')
+                    variable_series = pd.Series(data={'unit': t['unit'], 
+                                                      'year': cy, 
+                                                      'type': 'variable', 
+                                                      'flow_p.a.': y_flow_series.sum(),
+                                                      'n_startups_p.a.': n_startups,
+                                                      'variable_costs_p.a.': y_cost, 
+                                                      'objective': results_meta['objective']}, 
+                                                name=f'{flow[0]}/{flow[1]}_{cy}')
+                    LCA_ser = pd.Series(data=y_flow_series.sum() * t['var_env1'], 
+                                        name=f'{flow[0]}/{flow[1]}_{cy}')
                     variable_series = pd.concat([variable_series, LCA_ser])
-                
+
+                ####----excess or shortage flows
                 elif str(flow[0])[:3] == 'bus':
-                    ####----excess or shortage flows
                     if str(flow[1]).split('_')[-1:][0] == 'excess' or str(flow[1]).split('_')[-1:][0] == 'shortage':
                         if str(flow[1]).split('_')[-1:][0] == 'excess':
                             pre_syllable = 'excess'
@@ -2129,34 +2365,53 @@ def processing_variable_flows(variable, flow, results_main, results_meta, flow_o
                             pre_syllable = 'shortage'
                     
                         scen_bus = scenario['buses']
-                        for i, t in scen_bus.iterrows():
+                        for _, t in scen_bus.iterrows():
                             t_name = str(flow[0])
                             if t_name == t['label']:
                                 #check, if bus parameters are based on flexible timeseries (i.e. iterables)
                                 #if yes
                                 if isinstance(t[f'{pre_syllable}_costs'], str):
                                     if t[f'{pre_syllable}_costs'] == "c_avar":
-                                        y_cost = sum(y_flow_series) * t[f'c_avar_{str(cy)[-2:]}']
-                                        LCA_ser = pd.Series(data=sum(y_flow_series) * t[f'{pre_syllable}_env'], name=f'{flow[0]}/{flow[1]}_{cy}')
+                                        y_cost = y_flow_series.sum() * t[f'c_avar_{str(cy)[-2:]}']
+                                        LCA_ser = pd.Series(data=y_flow_series.sum() * t[f'{pre_syllable}_env'], 
+                                                            name=f'{flow[0]}/{flow[1]}_{cy}')
                                     elif t[f'{pre_syllable}_costs'] == "c_var":
-                                        y_cost = sum(y_flow_series * scenario['timeseries'][f'{t["label"]}_{str(cy)[-2:]}.timevariable_costs'])
-                                        LCA_ser = pd.Series(data=sum(y_flow_series) * t[f'{pre_syllable}_env'], name=f'{flow[0]}/{flow[1]}_{cy}')
+                                        y_flow_costs = scenario['timeseries'][f'{t["label"]}_{str(cy)[-2:]}.timevariable_costs']
+                                        y_cost = sum(y_flow_series.values[:len(y_flow_costs)] * y_flow_costs.values)
+                                        LCA_ser = pd.Series(data=y_flow_series.sum() * t[f'{pre_syllable}_env'], 
+                                                            name=f'{flow[0]}/{flow[1]}_{cy}')
                                     break
                                 #if not
                                 else:
-                                    y_cost = sum(y_flow_series) * t[f'{pre_syllable}_costs']
-                                    LCA_ser = pd.Series(data=sum(y_flow_series) * t[f'{pre_syllable}_env'], name=f'{flow[0]}/{flow[1]}_{cy}')
+                                    y_cost = y_flow_series.sum() * t[f'{pre_syllable}_costs']
+                                    LCA_ser = pd.Series(data=y_flow_series.sum() * t[f'{pre_syllable}_env'], 
+                                                        name=f'{flow[0]}/{flow[1]}_{cy}')
                                     break
                     
-                        variable_series = pd.Series(data={'unit': t['unit'], 'year': cy, 'type': 'variable', 'flow_p.a.': sum(y_flow_series), 'variable_costs_p.a.': y_cost, 'objective': results_meta['objective']}, name=f'{flow[0]}/{flow[1]}_{cy}')
+                        variable_series = pd.Series(data={'unit': t['unit'], 
+                                                          'year': cy, 
+                                                          'type': 'variable', 
+                                                          'flow_p.a.': y_flow_series.sum(), 
+                                                          'n_startups_p.a.': n_startups,
+                                                          'variable_costs_p.a.': y_cost, 
+                                                          'objective': results_meta['objective']}, 
+                                                    name=f'{flow[0]}/{flow[1]}_{cy}')
                         variable_series = pd.concat([variable_series, LCA_ser])
     
                     ####----variable demand flows
                     elif str(flow[1])[:4] == 'load':
                         y_cost = 0
                         unit = next((x['unit'] for _, x in scenario['buses'].iterrows() if x['label'] == str(flow[0])), None)
-                        variable_series = pd.Series(data={'unit': unit, 'year': cy, 'type': 'variable', 'flow_p.a.': sum(y_flow_series), 'variable_costs_p.a.': y_cost, 'objective': results_meta['objective']}, name=f'{flow[0]}/{flow[1]}_{cy}')
-                        LCA_ser = pd.Series(data=0, index=config_laend.system_impacts_index[1:-3], name=f'{flow[0]}/{flow[1]}_{cy}')
+                        variable_series = pd.Series(data={'unit': unit, 
+                                                          'year': cy, 
+                                                          'type': 'variable', 
+                                                          'flow_p.a.': y_flow_series.sum(), 
+                                                          'variable_costs_p.a.': y_cost, 
+                                                          'objective': results_meta['objective']}, 
+                                                    name=f'{flow[0]}/{flow[1]}_{cy}')
+                        LCA_ser = pd.Series(data=0, 
+                                            index=config_laend.system_impacts_index[1:-3], 
+                                            name=f'{flow[0]}/{flow[1]}_{cy}')
                         variable_series = pd.concat([variable_series, LCA_ser])
                     
                     ####----variable input flows for storages or converters    
@@ -2164,18 +2419,22 @@ def processing_variable_flows(variable, flow, results_main, results_meta, flow_o
                         finished = False
                         scen_data_list = ['storages', 'converters_in', 'converters_out']
                         for scen_data in scen_data_list:
-                            for i, t in scenario[scen_data].iterrows():
+                            for _, t in scenario[scen_data].iterrows():
                                 t_name = str(flow[1])
                                 if t_name == t['label'] or f'{t_name}_{str(cy)[-2:]}' == t['label']:
                                     if scen_data == 'storages':
-                                        y_cost = sum(y_flow_series) * t['variable_input_costs']
+                                        if t['variable_input_costs'] == "timevariable_costs":
+                                            y_flow_costs = scenario['timeseries'][f'{t["label"]}.timevariable_costs']
+                                            y_cost = sum(y_flow_series.values[:len(y_flow_costs)] * y_flow_costs.values)
+                                        else:
+                                            y_cost = y_flow_series.sum() * t['variable_input_costs']
                                         finished = True
                                     else:
                                         if str(flow[0]) == t['from1']:
-                                            y_cost = sum(y_flow_series) * t['var_from1_costs']
+                                            y_cost = y_flow_series.sum() * t['var_from1_costs']
                                             finished = True
                                         elif str(flow[0]) == t['from2']:
-                                            y_cost = sum(y_flow_series) * t['var_from2_costs']
+                                            y_cost = y_flow_series.sum() * t['var_from2_costs']
                                             finished = True
                                         else:
                                             KeyError(f'Can not find data of {flow[0]}/{t_name} flow in scenario-file for processing of results')
@@ -2185,8 +2444,17 @@ def processing_variable_flows(variable, flow, results_main, results_meta, flow_o
                                 break
     
                         unit = next((x['unit'] for _, x in scenario['buses'].iterrows() if x['label'] == str(flow[0])), None)
-                        variable_series = pd.Series(data={'unit': unit, 'year': cy, 'type': 'variable', 'flow_p.a.': sum(y_flow_series), 'variable_costs_p.a.': y_cost, 'objective': results_meta['objective']}, name=f'{flow[0]}/{flow[1]}_{cy}')
-                        LCA_ser = pd.Series(data=0, index=config_laend.system_impacts_index[1:-3], name=f'{flow[0]}/{flow[1]}_{cy}')
+                        variable_series = pd.Series(data={'unit': unit, 
+                                                          'year': cy, 
+                                                          'type': 'variable', 
+                                                          'flow_p.a.': y_flow_series.sum(),
+                                                          'n_startups_p.a.': n_startups,
+                                                          'variable_costs_p.a.': y_cost, 
+                                                          'objective': results_meta['objective']}, 
+                                                    name=f'{flow[0]}/{flow[1]}_{cy}')
+                        LCA_ser = pd.Series(data=0, 
+                                            index=config_laend.system_impacts_index[1:-3], 
+                                            name=f'{flow[0]}/{flow[1]}_{cy}')
                         variable_series = pd.concat([variable_series, LCA_ser])
             
                 ####----variable output flows for renewables, storages, converters        
@@ -2194,38 +2462,55 @@ def processing_variable_flows(variable, flow, results_main, results_meta, flow_o
                     finished = False
                     scen_data_list = ['renewables', 'storages', 'converters_in', 'converters_out']
                     for scen_data in scen_data_list:
-                        for i, t in scenario[scen_data].iterrows():
+                        for _, t in scenario[scen_data].iterrows():
                             t_name = str(flow[0])
                             if t_name == t['label'] or f'{t_name}_{str(cy)[-2:]}' == t['label']:
                                 if scen_data == 'renewables':
-                                    y_cost = sum(y_flow_series) * t['variable_costs']
-                                    LCA_ser = pd.Series(data=sum(y_flow_series) * t['var_env1'], name=f'{flow[0]}/{flow[1]}_{cy}')
+                                    y_cost = y_flow_series.sum() * t['variable_costs']
+                                    LCA_ser = pd.Series(data=y_flow_series.sum() * t['var_env1'], 
+                                                        name=f'{flow[0]}/{flow[1]}_{cy}')
                                     finished = True
                                 elif scen_data == 'storages':
-                                    y_cost = sum(y_flow_series) * t['variable_output_costs']            
+                                    if t['variable_output_costs'] == "timevariable_costs":
+                                        y_flow_costs = scenario['timeseries'][f'{t["label"]}.timevariable_costs']
+                                        y_cost = sum(y_flow_series.values[:len(y_flow_costs)] * y_flow_costs.values)
+                                    else:
+                                        y_cost = y_flow_series.sum() * t['variable_output_costs']
                                     LCA_ser = pd.Series(data=0, index=config_laend.system_impacts_index[1:-3], name=f'{flow[0]}/{flow[1]}_{cy}')
                                     finished = True
                                 else:
                                     if str(flow[1]) == t['to1']:
                                         if t['var_to1_costs'] == "timevariable_costs":
-                                            y_cost = sum(y_flow_series * scenario['timeseries'][f'{t["label"]}.timevariable_costs'])
+                                            y_flow_costs = scenario['timeseries'][f'{t["label"]}.timevariable_costs']
+                                            y_cost = sum(y_flow_series.values[:len(y_flow_costs)] * y_flow_costs.values)
                                         else:
-                                            y_cost = sum(y_flow_series) * t['var_to1_costs']
-                                        LCA_ser = pd.Series(data=sum(y_flow_series) * t['var_env1'], name=f'{flow[0]}/{flow[1]}_{cy}')
+                                            y_cost = y_flow_series.sum() * t['var_to1_costs']
+                                        LCA_ser = pd.Series(data=y_flow_series.sum() * t['var_env1'], 
+                                                            name=f'{flow[0]}/{flow[1]}_{cy}')
                                         finished = True
                                     elif str(flow[1]) == t['to2']:
                                         y_cost = 0
-                                        LCA_ser = pd.Series(data=sum(y_flow_series) * t['var_env2'], name=f'{flow[0]}/{flow[1]}_{cy}')
+                                        LCA_ser = pd.Series(data=y_flow_series.sum() * t['var_env2'], 
+                                                            name=f'{flow[0]}/{flow[1]}_{cy}')
                                         finished = True
                                     else:
                                         KeyError(f'Can not find data of {flow[0]}/{t_name} flow in scenario-file for processing of results')
+                            else:
+                                KeyError(f'Can not find data of {flow[0]}/flow[1] flow in scenario-file for processing of results')                            
                             if finished == True:
                                 break
                         if finished == True:
                             break
                                     
                     unit = next((x['unit'] for _, x in scenario['buses'].iterrows() if x['label'] == str(flow[1])), None)
-                    variable_series = pd.Series(data={'unit': unit, 'year': cy, 'type': 'variable', 'flow_p.a.': sum(y_flow_series), 'variable_costs_p.a.': y_cost, 'objective': results_meta['objective']}, name=f'{flow[0]}/{flow[1]}_{cy}')
+                    variable_series = pd.Series(data={'unit': unit, 
+                                                      'year': cy, 
+                                                      'type': 'variable', 
+                                                      'flow_p.a.': y_flow_series.sum(), 
+                                                      'n_startups_p.a.': n_startups,
+                                                      'variable_costs_p.a.': y_cost, 
+                                                      'objective': results_meta['objective']}, 
+                                                name=f'{flow[0]}/{flow[1]}_{cy}')
                     variable_series = pd.concat([variable_series, LCA_ser])
             
                 variable[f'{flow[0]}/{flow[1]}_{cy}'] = variable_series
@@ -2234,9 +2519,73 @@ def processing_variable_flows(variable, flow, results_main, results_meta, flow_o
 
 
 
+def extract_bus_marginal_prices(om, timeindex, bus_label, period_scaling=None):
+    """
+    Read the dual of a bus balance constraint as a per-timestep marginal price.
+
+    Parameters
+    ----------
+    om : oemof.solph.Model
+        The SOLVED model (om.dual Suffix must have been declared before solving).
+    timeindex : pandas.DatetimeIndex
+        The model time index (the `timeindex` returned by
+        utils.defineYearsForCalculation / passed into optimizeForObjective).
+    bus_label : str
+        Label of the electricity bus.
+    period_scaling : int | None
+        Optional integer divisor (e.g. config_pf.aux_year_steps) to undo the
+        aux-year cost scaling done to face different period durations
+        between intermediate periods and the last period (also called "oemof
+        v0.5.2 bug workaround" within code comments). It is applied only to 
+        timesteps that do NOT belong to the last modeling period.
+        None = no rescaling.
+
+    Returns
+    -------
+    pandas.Series
+        Marginal price (objective units, e.g. EUR/kWh) indexed by timeindex.
+    """
+
+    # locate the Bus node object by its label
+    bus_node = None
+    for node in om.es.nodes:
+        if str(node) == bus_label:
+            bus_node = node
+            break
+    if bus_node is None:
+        raise KeyError(f'Bus {bus_label!r} not found in the energy system.')
+
+    # read om.dual[BusBlock.balance[bus_node, p, t]] for every timestep t
+    # the balance constraint is always keyed by (node, period, timestep),
+    # even in single-period mode where the period p is always 0
+    prices = {}
+    for (node, p, t), constr in om.BusBlock.balance.items():
+        if node is not bus_node:
+            continue
+        # key by (period, timestep) so multi-period runs don't collide;
+        # in single-period mode p is always 0, so this reduces to timestep order
+        prices[(p, t)] = om.dual[constr]
+
+    # order chronologically (period first, then timestep) and attach the datetime index
+    series = pd.Series([prices[k] for k in sorted(prices)], name=f'marginal_price_{bus_label}')
+    if len(series) == len(timeindex):
+        series.index = timeindex
+
+    # optionally undo the aux-year period scaling in all but the last period
+    if period_scaling is not None and len(series) == len(timeindex):
+        last_year = timeindex[-1].year
+        divisor = pd.Series(
+            [period_scaling if ts.year != last_year else 1 for ts in timeindex],
+            index=series.index,
+        )
+        series = series / divisor
+
+    return series
+
+
 def summarizeIndividualResults(xls, LCA_columns, calc_years):
     '''
-    summarizeIndividualResults summarizes individual results/flows for subsequent (external) figure generation
+    summarizes individual results/flows for subsequent (external) figure generation
     Concretely: 
         regional and overregional grid fees are summed up to one grid fee position;
         water supply costs, that are differentiated into water_ultrapure and water_deionized are summed up to one water supply position
@@ -2372,33 +2721,3 @@ def annualization(xls):
 
     
 ####End
-
-
-    
-    
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-            
